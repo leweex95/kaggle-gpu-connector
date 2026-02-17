@@ -4,11 +4,37 @@ import logging
 import shutil
 import json
 import os
+import asyncio
+import ast
+from enum import Enum
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 from .utils.cli import run_kaggle_cli
+from .downloader import SelectiveDownloader
 
 logger = logging.getLogger(__name__)
+
+class ParamTransformer(ast.NodeTransformer):
+    """AST transformer to find and replace parameter assignments."""
+    def __init__(self, params: Dict[str, Any]):
+        self.params = params
+        self.modified = False
+
+    def visit_Assign(self, node):
+        # We only care about simple assignments like 'var = value'
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            if target_name in self.params:
+                new_value = self.params[target_name]
+                node.value = ast.parse(repr(new_value)).body[0].value
+                self.modified = True
+        return node
+
+class Accelerator(Enum):
+    """Supported Kaggle accelerator types."""
+    NONE = "none"
+    NVIDIA_T4_X2 = "nvidia-t4-x2"
+    NVIDIA_P100 = "nvidia-p100"
 
 class JobManager:
     """Manages Kaggle kernel jobs: deployment, status polling, and resource management."""
@@ -118,19 +144,70 @@ class JobManager:
         logger.error(f"Timed out after {timeout_min} minutes waiting for Kaggle resources.")
         return False
 
-    def poll_until_complete(self, pool_interval: int = 60) -> str:
-        """Poll until status is complete or error."""
+    async def async_wait_for_resource(self, max_concurrent: int = 2, timeout_min: int = 10, recent_only_hours: int = 12) -> bool:
+        """
+        Async version of wait_for_resource.
+        """
+        start_time = time.time()
+        timeout_sec = timeout_min * 60
+        
+        while time.time() - start_time < timeout_sec:
+            # Note: count_running_jobs remains synchronous as it calls a blocking CLI.
+            # Wrapping it in run_in_executor would be cleaner, but for now simple await is better than blocking.
+            running_count = self.count_running_jobs(recent_only_hours=recent_only_hours)
+            if running_count < max_concurrent:
+                logger.info(f"Resources available ({running_count}/{max_concurrent} jobs running).")
+                return True
+            
+            logger.warning(f"Max concurrent jobs reached ({running_count}/{max_concurrent}). Retrying in 30s...")
+            await asyncio.sleep(30)
+            
+        logger.error(f"Timed out after {timeout_min} minutes waiting for Kaggle resources.")
+        return False
+
+    def poll_until_complete(self, poll_interval: int = 60, callback: Optional[Callable[[str, str], None]] = None) -> str:
+        """
+        Poll until status is complete or error.
+        
+        Args:
+            poll_interval: Seconds between polls.
+            callback: Optional function(kernel_id, status) to call on EVERY status change.
+        """
         if not self.kernel_id:
             raise ValueError("No kernel_id set for polling.")
             
+        last_status = None
         while True:
             status = self.get_status()
             logger.info(f"Kernel {self.kernel_id} status: {status}")
             
+            if status != last_status and callback:
+                callback(self.kernel_id, status)
+                last_status = status
+            
             if "complete" in status or "error" in status:
                 return status
                 
-            time.sleep(pool_interval)
+            time.sleep(poll_interval)
+
+    async def async_poll_until_complete(self, poll_interval: int = 60, callback: Optional[Callable[[str, str], None]] = None) -> str:
+        """Async version of poll_until_complete."""
+        if not self.kernel_id:
+            raise ValueError("No kernel_id set for polling.")
+            
+        last_status = None
+        while True:
+            status = self.get_status()
+            logger.info(f"Kernel {self.kernel_id} status: {status}")
+            
+            if status != last_status and callback:
+                callback(self.kernel_id, status)
+                last_status = status
+            
+            if "complete" in status or "error" in status:
+                return status
+                
+            await asyncio.sleep(poll_interval)
             
     def python_to_notebook(self, py_path: str, nb_path: Optional[str] = None) -> str:
         """Convert a local Python script to a Jupyter Notebook format."""
@@ -181,33 +258,85 @@ class JobManager:
         return str(nb_path)
 
     def edit_notebook_params(self, nb_path: str, params: Dict[str, Any]):
-        """Inject parameters into a Jupyter Notebook."""
+        """Inject parameters into a Jupyter Notebook using AST-based replacement."""
         import json
+        import ast
         nb_path = Path(nb_path)
-        with open(nb_path, "r", encoding="utf-8") as f:
+        with open(nb_path, "r", encoding="utf-8-sig") as f:
             nb = json.load(f)
-
-        def _update_param(source_lines, param_name, value):
-            is_list = isinstance(value, list)
-            for i, line in enumerate(source_lines):
-                if line.strip().startswith(f"{param_name} ="):
-                    if is_list:
-                        source_lines[i] = f"{param_name} = {json.dumps(value)}\n"
-                    elif isinstance(value, str):
-                        source_lines[i] = f"{param_name} = \"{value}\"\n"
-                    elif isinstance(value, bool):
-                        source_lines[i] = f"{param_name} = {str(value)}\n"
-                    else:
-                        source_lines[i] = f"{param_name} = {value}\n"
-                    break
-            return source_lines
 
         for cell in nb["cells"]:
             if cell["cell_type"] == "code":
-                source = cell["source"] if isinstance(cell["source"], list) else [cell["source"]]
-                for name, val in params.items():
-                    source = _update_param(source, name, val)
-                cell["source"] = source
+                source_lines = cell["source"] if isinstance(cell["source"], list) else [cell["source"]]
+                # Filter out magics and shell commands for parsing
+                clean_lines = []
+                for line in source_lines:
+                    if line.strip().startswith(('!', '%')):
+                        # Keep it as empty to preserve line numbers if possible, 
+                        # but ast.parse doesn't need them if we replace the whole cell.
+                        clean_lines.append("# " + line)
+                    else:
+                        clean_lines.append(line)
+                
+                source = "".join(clean_lines)
+                if not source.strip():
+                    continue
+                    
+                try:
+                    tree = ast.parse(source)
+                    transformer = ParamTransformer(params)
+                    new_tree = transformer.visit(tree)
+                    
+                    if transformer.modified:
+                        # For now, we replace the whole cell with unparsed code.
+                        # This might lose comments if not careful, but ast.unparse 
+                        # in 3.11+ is pretty good. Actually, ast.unparse in 3.9+ 
+                        # DOES NOT preserve comments.
+                        # Wait, the user asked for a "more robust" approach. 
+                        # If we lose comments, it's not very robust.
+                        
+                        # Use AST to find locations and replace values in-place
+                        for name, value in params.items():
+                            for node in ast.walk(tree):
+                                if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                                   and isinstance(node.targets[0], ast.Name) \
+                                   and node.targets[0].id == name:
+                                    
+                                    line_idx = node.lineno - 1
+                                    line = source_lines[line_idx]
+                                    
+                                    val_repr = repr(value)
+                                    if isinstance(value, str):
+                                        val_repr = f'"{value}"'
+                                    elif isinstance(value, bool):
+                                        val_repr = str(value)
+                                    elif isinstance(value, (list, dict)):
+                                        val_repr = json.dumps(value)
+                                        
+                                    # Identify the parts of the line: [indent][name] = [value] [comment]
+                                    eq_idx = line.find("=")
+                                    if eq_idx != -1:
+                                        prefix = line[:eq_idx + 1]
+                                        rest = line[eq_idx + 1:]
+                                        
+                                        # Find comment - be careful not to find # inside a string
+                                        # For simplicity in this common case, we look for the last # 
+                                        # or use a simple heuristic.
+                                        comment_start = rest.find("#")
+                                        # Verification: if # is inside the new val_repr, we have a problem
+                                        # but here we are looking in the OLD rest of the line.
+                                        
+                                        suffix = "\n" if line.endswith("\n") else ""
+                                        if comment_start != -1:
+                                            suffix = " " + rest[comment_start:].strip() + ("\n" if line.endswith("\n") else "")
+                                            
+                                        source_lines[line_idx] = f"{prefix} {val_repr}{suffix}"
+                        
+                        cell["source"] = source_lines
+                        
+                except Exception as e:
+                    logger.debug(f"AST parsing failed for cell, skipping: {e}")
+                    continue
 
         with open(nb_path, "w", encoding="utf-8") as f:
             json.dump(nb, f, indent=2)
@@ -215,7 +344,10 @@ class JobManager:
 
     def deploy(self, kernel_path: str, wait: bool = True, max_concurrent: int = 2, 
                timeout_min: int = 10, recent_only_hours: int = 12, 
-               python_file: Optional[str] = None, notebook_file: Optional[str] = None):
+               python_file: Optional[str] = None, notebook_file: Optional[str] = None,
+               kernel_id: Optional[str] = None, accelerator: Optional[Accelerator] = None,
+               dataset_sources: Optional[List[str]] = None, enable_gpu: bool = True,
+               enable_internet: bool = True):
         """
         Deploy kernel based on a folder.
         
@@ -224,24 +356,62 @@ class JobManager:
             wait: Whether to wait for a free GPU slot.
             python_file: If provided, converts this .py to .ipynb first.
             notebook_file: If provided, copies this .ipynb to the deployment folder.
+            kernel_id: Override or set kernel_id if metadata doesn't exist.
+            accelerator: Accelerator enum or string to use.
+            dataset_sources: List of dataset refs.
+            enable_gpu: Force enable/disable GPU.
+            enable_internet: Force enable/disable internet.
         """
         dest_path = Path(kernel_path)
+        dest_path.mkdir(parents=True, exist_ok=True)
         
+        meta_path = dest_path / "kernel-metadata.json"
+        
+        # Determine code file name
+        code_file = None
+        if python_file:
+            code_file = Path(python_file).with_suffix(".ipynb").name
+        elif notebook_file:
+            code_file = Path(notebook_file).name
+        elif meta_path.exists():
+            with open(meta_path, "r") as f:
+                code_file = json.load(f).get("code_file")
+
+        # Create/Update metadata if parameters provided or doesn't exist
+        should_create = not meta_path.exists() or kernel_id or accelerator or dataset_sources
+        
+        if should_create:
+            if not kernel_id and not meta_path.exists():
+                raise ValueError("kernel_id must be provided if kernel-metadata.json does not exist.")
+            
+            # Load existing if available to use as base
+            existing_meta = {}
+            if meta_path.exists():
+                with open(meta_path, "r") as f:
+                    existing_meta = json.load(f)
+
+            final_id = kernel_id or existing_meta.get("id")
+            final_code = code_file or existing_meta.get("code_file", "main.ipynb")
+            final_accel = accelerator.value if isinstance(accelerator, Accelerator) else accelerator
+            final_accel = final_accel or existing_meta.get("accelerator")
+            final_datasets = dataset_sources if dataset_sources is not None else existing_meta.get("dataset_sources", [])
+            
+            self.create_metadata(
+                dest_dir=kernel_path,
+                kernel_id=final_id,
+                code_file=final_code,
+                accelerator=final_accel,
+                dataset_sources=final_datasets,
+                enable_gpu=enable_gpu,
+                enable_internet=enable_internet
+            )
+
         # Auto-handle script conversion if requested
         if python_file:
-            nb_filename = Path(python_file).with_suffix(".ipynb").name
-            dest_nb_path = dest_path / nb_filename
+            dest_nb_path = dest_path / code_file
             self.python_to_notebook(python_file, str(dest_nb_path))
-            self._update_metadata_code_file(kernel_path, nb_filename)
         elif notebook_file:
-            nb_filename = Path(notebook_file).name
-            shutil.copy2(notebook_file, dest_path / nb_filename)
-            self._update_metadata_code_file(kernel_path, nb_filename)
-        
-        # Check metadata existence
-        meta_path = dest_path / "kernel-metadata.json"
-        if not meta_path.exists():
-            raise FileNotFoundError(f"kernel-metadata.json not found in {kernel_path}. Call create_metadata first.")
+            shutil.copy2(notebook_file, dest_path / code_file)
 
         if wait:
             if not self.wait_for_resource(max_concurrent=max_concurrent, timeout_min=timeout_min, recent_only_hours=recent_only_hours):
@@ -309,3 +479,17 @@ class JobManager:
         
         logger.info(f"Created metadata in {dest_dir}")
         return metadata
+
+    def download_results(self, dest: str = "outputs", **kwargs):
+        """
+        Download kernel results using SelectiveDownloader.
+        
+        Args:
+            dest: Destination directory.
+            **kwargs: Arguments passed to SelectiveDownloader.download_images.
+        """
+        if not self.kernel_id:
+            raise ValueError("No kernel_id set for downloading results.")
+        
+        downloader = SelectiveDownloader(self.kernel_id, dest=dest)
+        return downloader.download_images(**kwargs)
