@@ -1,0 +1,17 @@
+[tool.poetry]
+name = "kaggle-gpu-connector"
+version = "0.1.0"
+description = "Stand-alone connector for Kaggle GPU jobs and output management."
+authors = ["CS <cs@example.com>"]
+readme = "README.md"
+packages = [{include = "kaggle_connector", from = "src"}]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+kaggle = "^1.6"
+pyyaml = "^6.0"
+python-dotenv = "^1.0"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
