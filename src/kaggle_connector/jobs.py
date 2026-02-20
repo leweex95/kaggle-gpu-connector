@@ -186,6 +186,15 @@ class JobManager:
                 last_status = status
             
             if "complete" in status or "error" in status:
+                if "error" in status:
+                    logger.error(f"Kernel {self.kernel_id} failed. Fetching diagnostics...")
+                    logs = self.get_logs()
+                    if logs:
+                        print("\n=== FAILURE DIAGNOSTICS ===")
+                        print(logs)
+                        print("===========================\n")
+                    else:
+                        logger.warning("No log files found for failure diagnostics.")
                 return status
                 
             time.sleep(poll_interval)
@@ -205,9 +214,79 @@ class JobManager:
                 last_status = status
             
             if "complete" in status or "error" in status:
+                if "error" in status:
+                    # For async version, we'll use a thread for get_logs or just run it synchronously 
+                    # since it's the end of the loop anyway.
+                    logs = self.get_logs()
+                    if logs:
+                        print("\n=== FAILURE DIAGNOSTICS ===")
+                        print(logs)
+                        print("===========================\n")
                 return status
                 
             await asyncio.sleep(poll_interval)
+
+    def get_logs(self, kernel_id: Optional[str] = None) -> str:
+        """Fetch current execution logs from the Kaggle kernel."""
+        import tempfile
+        target_id = kernel_id or self.kernel_id
+        if not target_id:
+            raise ValueError("No kernel_id provided.")
+            
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # We use the standard timeout
+            result = run_kaggle_cli(["kernels", "output", target_id, "-p", tmpdir])
+            if result.returncode != 0:
+                logger.error(f"Failed to fetch logs for {target_id}: {result.stderr}")
+                return ""
+            
+            # Look for log files or text files
+            log_files = list(Path(tmpdir).rglob("*.log"))
+            if not log_files:
+                log_files = list(Path(tmpdir).rglob("*.txt"))
+            
+            if not log_files:
+                return ""
+            
+            # Sort to maintain order
+            log_files.sort()
+            
+            logs = []
+            for log_file in log_files:
+                try:
+                    content = log_file.read_text(encoding='utf-8', errors='replace')
+                    if content.strip():
+                        logs.append(f"--- {log_file.name} ---\n{content}")
+                except Exception as e:
+                    logger.debug(f"Could not read {log_file}: {e}")
+            
+            return "\n".join(logs)
+
+    def stream_logs(self, polling_interval: int = 30, callback: Optional[Callable[[str], None]] = None):
+        """Stream logs periodically while the kernel is running."""
+        logger.info(f"Starting log stream for {self.kernel_id}...")
+        last_logs = ""
+        while True:
+            status = self.get_status()
+            current_logs = self.get_logs()
+            
+            if current_logs != last_logs:
+                new_content = current_logs
+                if last_logs and current_logs.startswith(last_logs):
+                    new_content = current_logs[len(last_logs):]
+                
+                if new_content.strip():
+                    if callback:
+                        callback(new_content)
+                    else:
+                        print(new_content, end="", flush=True)
+                    last_logs = current_logs
+            
+            if "complete" in status or "error" in status:
+                logger.info(f"Streaming stopped (status: {status})")
+                break
+            
+            time.sleep(polling_interval)
             
     def python_to_notebook(self, py_path: str, nb_path: Optional[str] = None) -> str:
         """Convert a local Python script to a Jupyter Notebook format."""

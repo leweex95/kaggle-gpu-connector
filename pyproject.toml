@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "kaggle-gpu-connector"
-version = "0.2.0"
+version = "0.2.1"
 description = "Stand-alone connector for Kaggle GPU jobs and output management."
 authors = ["CS <cs@example.com>"]
 readme = "README.md"
