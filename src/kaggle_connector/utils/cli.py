@@ -1,8 +1,9 @@
+import os
 import subprocess
 import sys
 import shutil
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Mapping, Optional
 
 def get_kaggle_command() -> List[str]:
     """
@@ -28,15 +29,28 @@ def get_kaggle_command() -> List[str]:
 
     return [sys.executable, "-m", "kaggle.cli"]
 
-def run_kaggle_cli(args: List[str], timeout: int = 30) -> subprocess.CompletedProcess:
-    """
-    Run a Kaggle CLI command.
-    """
+def kaggle_cli_env() -> Dict[str, str]:
+    """Return the CLI environment with UTF-8 enabled for child processes."""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def run_kaggle_cli(args: List[str], timeout: int = 30, input_text: Optional[str] = None,
+                   env: Optional[Mapping[str, str]] = None) -> subprocess.CompletedProcess:
+    """Run a Kaggle CLI command with UTF-8 input and output."""
     cmd = get_kaggle_command() + args
+    cli_env = kaggle_cli_env()
+    if env is not None:
+        cli_env.update(env)
+
     return subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         encoding='utf-8',
-        timeout=timeout
+        timeout=timeout,
+        input=input_text,
+        env=cli_env
     )

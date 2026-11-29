@@ -16,6 +16,23 @@ pip install .
 - **Selective Downloading**: Download only essential results (images) and exit when the output is stable.
 - **Generic Dataset Sync**: Create and update Kaggle datasets with multiple local files.
 - **Polling & Monitoring**: Built-in CLI for real-time tracking of job status.
+- **High-Level Python Jobs**: `JobManager.run_python` handles kernel selection, queue retries, cancellation, logs, and output download.
+
+## High-Level Python Job
+
+```python
+from kaggle_connector import JobManager
+
+result = JobManager().run_python(
+    "from pathlib import Path\n"
+    "Path('result.txt').write_text('done', encoding='utf-8')",
+    output_file="result.txt",
+)
+print(result.decode("utf-8"))
+```
+
+Pass a `Path` instead of source text to run a Python file. Use `kernel_ids=[...]` to reuse
+available kernels; if all are busy, a new kernel is created automatically.
 
 ## CLI Usage
 

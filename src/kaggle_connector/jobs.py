@@ -6,13 +6,20 @@ import json
 import os
 import asyncio
 import ast
+import tempfile
+import uuid
 from enum import Enum
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Callable
+from typing import Optional, List, Dict, Any, Callable, Iterable, Union
 from .utils.cli import run_kaggle_cli
 from .downloader import SelectiveDownloader
+from .auth import get_kaggle_username
+from .errors import KaggleJobError, KernelBusyError, KernelQueuedTimeout
 
 logger = logging.getLogger(__name__)
+
+_TERMINAL_STATUSES = {"complete", "error", "cancel_acknowledged", "cancelled"}
+_SELECTABLE_STATUSES = _TERMINAL_STATUSES | {"unknown"}
 
 class ParamTransformer(ast.NodeTransformer):
     """AST transformer to find and replace parameter assignments."""
@@ -59,7 +66,223 @@ class JobManager:
         except Exception as e:
             logger.error(f"Failed to check status for {target_id}: {e}")
             return "unknown"
-            
+
+    def select_available_kernel(self, kernel_ids: Iterable[str]) -> str:
+        """Select a terminal or unknown kernel that can be deployed again."""
+        busy_statuses = {}
+        for kernel_id in kernel_ids:
+            status = self.get_status(kernel_id).lower()
+            if status in _SELECTABLE_STATUSES:
+                self.kernel_id = kernel_id
+                return kernel_id
+            busy_statuses[kernel_id] = status
+
+        details = ", ".join(f"{kernel_id}: {status}" for kernel_id, status in busy_statuses.items())
+        raise KernelBusyError(f"No available Kaggle kernel. Busy statuses: {details}")
+
+    def wait_until_complete(self, poll_interval_seconds: float = 15,
+                            queued_timeout_seconds: float = 300,
+                            unknown_timeout_seconds: float = 60,
+                            sleep: Callable[[float], None] = time.sleep,
+                            clock: Callable[[], float] = time.monotonic) -> str:
+        """Wait for a terminal status, with separate queue and unknown timeouts."""
+        if not self.kernel_id:
+            raise KaggleJobError("No kernel_id set for waiting.")
+
+        queued_since = None
+        unknown_since = None
+        while True:
+            status = self.get_status().lower()
+            now = clock()
+            logger.info(f"Kernel {self.kernel_id} status: {status}")
+
+            if status in ("complete", "error"):
+                return status
+            if status in ("cancel_acknowledged", "cancelled"):
+                raise KaggleJobError(f"Kernel {self.kernel_id} was cancelled (status: {status}).")
+
+            if status == "queued":
+                if queued_since is None:
+                    queued_since = now
+                elif now - queued_since > queued_timeout_seconds:
+                    raise KernelQueuedTimeout(
+                        f"Kernel {self.kernel_id} remained queued for more than "
+                        f"{queued_timeout_seconds} seconds."
+                    )
+            else:
+                queued_since = None
+
+            if status == "unknown":
+                if unknown_since is None:
+                    unknown_since = now
+                elif now - unknown_since > unknown_timeout_seconds:
+                    raise KaggleJobError(
+                        f"Kernel {self.kernel_id} remained unknown for more than "
+                        f"{unknown_timeout_seconds} seconds."
+                    )
+            else:
+                unknown_since = None
+
+            sleep(poll_interval_seconds)
+
+    def cancel(self) -> bool:
+        """Delete the current kernel, confirming the CLI prompt."""
+        if not self.kernel_id:
+            raise KaggleJobError("No kernel_id set for cancellation.")
+
+        try:
+            result = run_kaggle_cli(
+                ["kernels", "delete", self.kernel_id],
+                input_text="yes\n"
+            )
+        except Exception as exc:
+            raise KaggleJobError(f"Failed to cancel kernel {self.kernel_id}: {exc}") from exc
+
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            raise KaggleJobError(
+                f"Failed to cancel kernel {self.kernel_id}: {details or 'unknown CLI error'}"
+            )
+        return True
+
+    def download_output(self, output_file: str, dest_dir: str) -> Path:
+        """Download kernel outputs and return the requested file."""
+        if not self.kernel_id:
+            raise KaggleJobError("No kernel_id set for downloading output.")
+
+        destination = Path(dest_dir)
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            result = run_kaggle_cli(
+                ["kernels", "output", self.kernel_id, "-p", str(destination)]
+            )
+        except Exception as exc:
+            raise KaggleJobError(
+                f"Failed to download output for kernel {self.kernel_id}: {exc}"
+            ) from exc
+
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            raise KaggleJobError(
+                f"Failed to download output for kernel {self.kernel_id}: "
+                f"{details or 'unknown CLI error'}"
+            )
+
+        requested_file = Path(output_file)
+        output_path = destination / requested_file
+        if output_path.is_file():
+            return output_path
+
+        matches = sorted(path for path in destination.rglob(requested_file.name) if path.is_file())
+        if len(matches) == 1:
+            return matches[0]
+        raise KaggleJobError(
+            f"Kernel {self.kernel_id} output does not contain a unique {output_file!r} file."
+        )
+
+    def run_python(self, source: Union[str, Path], *, kernel_id: Optional[str] = None,
+                   kernel_ids: Optional[Iterable[str]] = None, output_file: str,
+                   accelerator: Accelerator = Accelerator.NVIDIA_T4_X2,
+                   queued_timeout_seconds: float = 300, unknown_timeout_seconds: float = 60,
+                   max_attempts: int = 3, poll_interval_seconds: float = 15,
+                   enable_internet: bool = True) -> bytes:
+        """Run Python source on Kaggle and return the requested output bytes."""
+        if kernel_id is not None and kernel_ids is not None:
+            raise ValueError("Provide either kernel_id or kernel_ids, not both.")
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+
+        if isinstance(source, Path):
+            source_text = source.read_text(encoding="utf-8")
+        elif isinstance(source, str):
+            source_text = source
+        else:
+            raise TypeError("source must be Python source text or a Path.")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            work_dir = Path(tmpdir)
+            (work_dir / "runner.py").write_text(source_text, encoding="utf-8")
+
+            fixed_kernel = False
+            if kernel_id is not None:
+                candidates = [kernel_id]
+                fixed_kernel = True
+            elif kernel_ids is not None:
+                candidates = list(kernel_ids)
+            elif self.kernel_id:
+                candidates = [self.kernel_id]
+                fixed_kernel = True
+            else:
+                candidates = []
+
+            try:
+                selected_kernel = self.select_available_kernel(candidates)
+            except KernelBusyError:
+                if fixed_kernel:
+                    raise
+                selected_kernel = f"{get_kaggle_username()}/job-{uuid.uuid4().hex}"
+
+            self.kernel_id = selected_kernel
+            accelerator_value = accelerator.value if isinstance(accelerator, Accelerator) else accelerator
+            self.create_metadata(
+                dest_dir=str(work_dir),
+                kernel_id=self.kernel_id,
+                code_file="runner.py",
+                accelerator=accelerator_value,
+                enable_gpu=accelerator_value not in (None, "none"),
+                enable_internet=enable_internet
+            )
+
+            output_dir = work_dir / "output"
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    self.deploy(
+                        str(work_dir),
+                        wait=False,
+                        kernel_id=self.kernel_id,
+                        accelerator=accelerator,
+                        enable_internet=enable_internet
+                    )
+                except KaggleJobError:
+                    raise
+                except Exception as exc:
+                    raise KaggleJobError(
+                        f"Failed to deploy kernel {self.kernel_id}: {exc}"
+                    ) from exc
+
+                try:
+                    status = self.wait_until_complete(
+                        poll_interval_seconds=poll_interval_seconds,
+                        queued_timeout_seconds=queued_timeout_seconds,
+                        unknown_timeout_seconds=unknown_timeout_seconds
+                    )
+                except KernelQueuedTimeout:
+                    self.cancel()
+                    if attempt == max_attempts:
+                        raise
+                    logger.warning(
+                        f"Kernel {self.kernel_id} queue timed out; "
+                        f"redeploying (attempt {attempt + 1}/{max_attempts})."
+                    )
+                    continue
+
+                if status == "error":
+                    try:
+                        logs = self.get_logs()
+                    except Exception as exc:
+                        logger.warning(f"Failed to fetch logs for {self.kernel_id}: {exc}")
+                        logs = ""
+                    message = f"Kaggle kernel {self.kernel_id} failed."
+                    if logs:
+                        message += f"\n{logs}"
+                    raise KaggleJobError(message)
+
+                output_path = self.download_output(output_file, str(output_dir))
+                try:
+                    return output_path.read_bytes()
+                except OSError as exc:
+                    raise KaggleJobError(f"Failed to read kernel output {output_path}: {exc}") from exc
+
     def count_running_jobs(self, recent_only_hours: int = 12) -> int:
         """
         Count running jobs for the authenticated user.
