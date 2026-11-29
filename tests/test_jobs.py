@@ -11,7 +11,13 @@ from kaggle_connector.jobs import JobManager
 
 class KernelSelectionTests(unittest.TestCase):
     def test_terminal_and_unknown_kernels_are_selectable(self):
-        for status in ("complete", "error", "cancel_acknowledged", "cancelled", "unknown"):
+        for status in (
+            "kernelworkerstatus.complete",
+            "kernelworkerstatus.error",
+            "kernelworkerstatus.cancel_acknowledged",
+            "kernelworkerstatus.cancelled",
+            "unknown",
+        ):
             with self.subTest(status=status):
                 manager = JobManager()
                 manager.get_status = Mock(return_value=status)
@@ -24,7 +30,11 @@ class KernelSelectionTests(unittest.TestCase):
 
     def test_busy_kernels_are_skipped(self):
         manager = JobManager()
-        manager.get_status = Mock(side_effect=["queued", "running", "unknown"])
+        manager.get_status = Mock(side_effect=[
+            "kernelworkerstatus.queued",
+            "kernelworkerstatus.running",
+            "unknown",
+        ])
 
         selected = manager.select_available_kernel(["owner/queued", "owner/running", "owner/new"])
 
@@ -37,7 +47,10 @@ class KernelSelectionTests(unittest.TestCase):
 
     def test_all_busy_kernels_raise(self):
         manager = JobManager()
-        manager.get_status = Mock(side_effect=["queued", "running"])
+        manager.get_status = Mock(side_effect=[
+            "kernelworkerstatus.queued",
+            "kernelworkerstatus.running",
+        ])
 
         with self.assertRaises(KernelBusyError):
             manager.select_available_kernel(["owner/queued", "owner/running"])
@@ -46,7 +59,12 @@ class KernelSelectionTests(unittest.TestCase):
 class WaitUntilCompleteTests(unittest.TestCase):
     def test_transient_unknown_status_is_retried(self):
         manager = JobManager("owner/kernel")
-        manager.get_status = Mock(side_effect=["unknown", "queued", "running", "complete"])
+        manager.get_status = Mock(side_effect=[
+            "unknown",
+            "kernelworkerstatus.queued",
+            "kernelworkerstatus.running",
+            "kernelworkerstatus.complete",
+        ])
         clock = Mock(side_effect=[0, 15, 30, 45])
         sleep = Mock()
 
@@ -74,7 +92,7 @@ class WaitUntilCompleteTests(unittest.TestCase):
 
     def test_queued_timeout_is_raised(self):
         manager = JobManager("owner/kernel")
-        manager.get_status = Mock(return_value="queued")
+        manager.get_status = Mock(return_value="kernelworkerstatus.queued")
         clock = Mock(side_effect=[0, 301])
         sleep = Mock()
 
@@ -89,7 +107,11 @@ class WaitUntilCompleteTests(unittest.TestCase):
 
     def test_running_status_is_not_queue_timed_out(self):
         manager = JobManager("owner/kernel")
-        manager.get_status = Mock(side_effect=["queued", "running", "complete"])
+        manager.get_status = Mock(side_effect=[
+            "kernelworkerstatus.queued",
+            "kernelworkerstatus.running",
+            "kernelworkerstatus.complete",
+        ])
         clock = Mock(side_effect=[0, 1000, 1001])
         sleep = Mock()
 

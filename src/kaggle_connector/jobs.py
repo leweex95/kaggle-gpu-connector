@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 _TERMINAL_STATUSES = {"complete", "error", "cancel_acknowledged", "cancelled"}
 _SELECTABLE_STATUSES = _TERMINAL_STATUSES | {"unknown"}
 
+
+def _status_name(status: str) -> str:
+    """Normalize Kaggle's ``KernelWorkerStatus.X`` values to ``x``."""
+    return (status or "unknown").lower().rsplit(".", 1)[-1]
+
+
 class ParamTransformer(ast.NodeTransformer):
     """AST transformer to find and replace parameter assignments."""
     def __init__(self, params: Dict[str, Any]):
@@ -71,7 +77,7 @@ class JobManager:
         """Select a terminal or unknown kernel that can be deployed again."""
         busy_statuses = {}
         for kernel_id in kernel_ids:
-            status = self.get_status(kernel_id).lower()
+            status = _status_name(self.get_status(kernel_id))
             if status in _SELECTABLE_STATUSES:
                 self.kernel_id = kernel_id
                 return kernel_id
@@ -92,7 +98,7 @@ class JobManager:
         queued_since = None
         unknown_since = None
         while True:
-            status = self.get_status().lower()
+            status = _status_name(self.get_status())
             now = clock()
             logger.info(f"Kernel {self.kernel_id} status: {status}")
 
@@ -104,9 +110,9 @@ class JobManager:
             if status == "queued":
                 if queued_since is None:
                     queued_since = now
-                elif now - queued_since > queued_timeout_seconds:
+                elif now - queued_since >= queued_timeout_seconds:
                     raise KernelQueuedTimeout(
-                        f"Kernel {self.kernel_id} remained queued for more than "
+                        f"Kernel {self.kernel_id} remained queued for at least "
                         f"{queued_timeout_seconds} seconds."
                     )
             else:
@@ -115,9 +121,9 @@ class JobManager:
             if status == "unknown":
                 if unknown_since is None:
                     unknown_since = now
-                elif now - unknown_since > unknown_timeout_seconds:
+                elif now - unknown_since >= unknown_timeout_seconds:
                     raise KaggleJobError(
-                        f"Kernel {self.kernel_id} remained unknown for more than "
+                        f"Kernel {self.kernel_id} remained unknown for at least "
                         f"{unknown_timeout_seconds} seconds."
                     )
             else:
@@ -133,7 +139,8 @@ class JobManager:
         try:
             result = run_kaggle_cli(
                 ["kernels", "delete", self.kernel_id],
-                input_text="yes\n"
+                input_text="yes\n",
+                timeout=60,
             )
         except Exception as exc:
             raise KaggleJobError(f"Failed to cancel kernel {self.kernel_id}: {exc}") from exc
@@ -154,7 +161,8 @@ class JobManager:
         try:
             destination.mkdir(parents=True, exist_ok=True)
             result = run_kaggle_cli(
-                ["kernels", "output", self.kernel_id, "-p", str(destination)]
+                ["kernels", "output", self.kernel_id, "-p", str(destination)],
+                timeout=120,
             )
         except Exception as exc:
             raise KaggleJobError(
