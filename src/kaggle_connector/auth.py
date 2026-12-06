@@ -5,15 +5,30 @@ import tempfile
 import shutil
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-from kaggle.api.kaggle_api_extended import KaggleApi
 from .config import load_config
+from .errors import KaggleConfigurationError
 
 logger = logging.getLogger(__name__)
+
+
+def get_kaggle_username() -> str:
+    """Return the configured Kaggle username."""
+    from kaggle import api
+
+    username = api.config_values.get("username")
+    if not username:
+        raise KaggleConfigurationError(
+            "Kaggle username is missing. Configure KAGGLE_USERNAME or ~/.kaggle/kaggle.json."
+        )
+    return username
+
 
 class DatasetManager:
     """Manages Kaggle datasets: synchronization, creation, and updating."""
     
     def __init__(self):
+        from kaggle.api.kaggle_api_extended import KaggleApi
+
         self.api = KaggleApi()
         self.api.authenticate()
 

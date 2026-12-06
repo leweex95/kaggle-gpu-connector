@@ -6,7 +6,14 @@ from .downloader import (
     DATA_EXTENSIONS
 )
 from .config import load_config
-from .auth import DatasetManager
+from .auth import DatasetManager, get_kaggle_username
+from .errors import (
+    KaggleConnectorError,
+    KaggleJobError,
+    KernelQueuedTimeout,
+    KernelBusyError,
+    KaggleConfigurationError
+)
 
 __all__ = [
     "JobManager", 
@@ -16,5 +23,11 @@ __all__ = [
     "AUDIO_EXTENSIONS", 
     "DATA_EXTENSIONS",
     "load_config", 
-    "DatasetManager"
+    "DatasetManager",
+    "get_kaggle_username",
+    "KaggleConnectorError",
+    "KaggleJobError",
+    "KernelQueuedTimeout",
+    "KernelBusyError",
+    "KaggleConfigurationError"
 ]
