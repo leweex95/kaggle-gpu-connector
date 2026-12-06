@@ -291,6 +291,11 @@ class JobManager:
                 except OSError as exc:
                     raise KaggleJobError(f"Failed to read kernel output {output_path}: {exc}") from exc
 
+    def run_batch(self, worker, items, **job_options):
+        """Run independent JSON inputs in one initialized worker and return bytes plus manifest."""
+        from .batch import run_batch
+        return run_batch(self, worker, items, **job_options)
+
     def count_running_jobs(self, recent_only_hours: int = 12) -> int:
         """
         Count running jobs for the authenticated user.
