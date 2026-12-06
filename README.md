@@ -34,6 +34,24 @@ print(result.decode("utf-8"))
 Pass a `Path` instead of source text to run a Python file. Use `kernel_ids=[...]` to reuse
 available kernels; if all are busy, a new kernel is created automatically.
 
+## Generic batch execution
+
+`JobManager.run_batch(worker, items, **job_options)` submits one remote job with one worker initialization and ordered per-item results. The trusted worker source (string or Path) defines `initialize()` and `process_item(state, item) -> bytes`. Items are JSON data, not Python code.
+
+```python
+worker = """
+def initialize():
+    return {"factor": 2}
+
+def process_item(state, item):
+    return str(state["factor"] * item).encode("utf-8")
+"""
+results, manifest = JobManager().run_batch(worker, [3, 5], max_attempts=1)
+assert results == [b"6", b"10"]
+```
+
+The manifest includes initialization time, per-item inference time, result index, size and SHA-256. Results are integrity-checked and returned in input order; an incomplete or corrupt batch raises an error rather than returning partial results. The current transport accepts 1–128 JSON inputs, caps generated source at 900 KB and caps result data at 512 MiB. Large files should be staged separately. Model loading, item processing, inference settings and result semantics remain the caller's responsibility. The API reuses the existing job lifecycle and queue retry policy; it does not add item-level retries or an independent running-job deadline.
+
 ## CLI Usage
 
 Run the tool using `python -m kaggle_connector.cli_main <command> [options]`.
